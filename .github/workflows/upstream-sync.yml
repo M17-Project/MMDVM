@@ -1,21 +1,24 @@
 name: Upstream sync
 
-# Opens a pull request from G4KLX's master when it has commits this master doesn't. Merge it with
-# "Create a merge commit".
+# Opens a pull request that merges G4KLX's master when it has commits this master doesn't. Merge it
+# with "Create a merge commit".
 #
-# G4KLX's master is copied to the g4klx-master branch here, and the pull request is opened from that
-# branch. Both are done with SYNC_TOKEN, a fine-grained personal access token for this repository
-# with Contents, Pull requests and Workflows: Read and write, so the Build workflow runs without
-# approval. A pull request straight from g4klx:master needs a maintainer to approve the Build run
-# for each of G4KLX's pushes, because GitHub counts him as the actor, and so does one opened with
-# the workflow's token. Workflows permission is needed to push G4KLX's commits that change
-# .github/workflows. The merge is also test-built here and the result goes in the pull request.
-# Each run updates the branch to G4KLX's latest master, tests the merge again and rewrites the
-# pull request's description.
+# The pull request comes from the g4klx-master branch here, which holds this workflow's merge of
+# master and G4KLX's master, then a commit with the release/ images built from that merge. Each image
+# reports the merge's GitID. The branch is pushed and the pull request opened with SYNC_TOKEN, a
+# fine-grained personal access token for this repository with Contents, Pull requests and
+# Workflows: Read and write, so the Build workflow runs without approval. A pull request straight
+# from g4klx:master needs a maintainer to approve the Build run for each of G4KLX's pushes, because
+# GitHub counts him as the actor, and so does one opened with the workflow's token. Workflows
+# permission is needed to push G4KLX's commits that change .github/workflows.
 #
-# If the merge conflicts, resolve it locally: merge g4klx/master into a branch off master, open a
-# pull request titled "Merge G4KLX's master" from that branch, and close the one opened here. While
-# that pull request is open, this workflow doesn't open another.
+# While the pull request is open, each run rebuilds the branch if master or G4KLX's master has moved
+# since, and rewrites the pull request's description. If neither has moved, it leaves both alone.
+#
+# If the merge conflicts, the branch is G4KLX's master itself, so the pull request shows the
+# conflicts. Resolve them locally: merge g4klx/master into a branch off master, add the release
+# binaries commit, open a pull request titled "Merge G4KLX's master" from that branch, and close the
+# one opened here. While that pull request is open, this workflow doesn't open another.
 
 on:
   schedule:
@@ -56,64 +59,110 @@ jobs:
           git remote add upstream https://github.com/g4klx/MMDVM.git
           git fetch -q upstream master
 
+          master=$(git rev-parse HEAD)
+          upstream=$(git rev-parse upstream/master)
           count=$(git rev-list --count HEAD..upstream/master)
           prs=$(gh pr list -R "$GITHUB_REPOSITORY" --base master --state open --json number,title,headRepositoryOwner,headRefName)
           pr=$(jq -r --arg owner "$GITHUB_REPOSITORY_OWNER" '.[] | select(.headRepositoryOwner.login == $owner and .headRefName == "g4klx-master") | .number' <<< "$prs")
           manual=$(jq -r --arg owner "$GITHUB_REPOSITORY_OWNER" '.[] | select(.title == "Merge G4KLX'"'"'s master" and (.headRepositoryOwner.login != $owner or .headRefName != "g4klx-master")) | .number' <<< "$prs" | head -1)
 
+          # The branch's merge, under the release binaries commit if there is one
+          built=""
+          if [ -n "$pr" ] && git fetch -q origin g4klx-master; then
+            head=$(git rev-parse FETCH_HEAD)
+            for merge in "$head" "$head^"; do
+              if [ "$(git rev-parse -q --verify "$merge^1")" = "$master" ] && [ "$(git rev-parse -q --verify "$merge^2")" = "$upstream" ]; then
+                built=yes
+              fi
+            done
+          fi
+
           if [ "$count" -eq 0 ]; then
             echo "master is up to date with G4KLX's master" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$built" ]; then
+            echo "G4KLX's master has $count new commits, already merged and built in #$pr" | tee -a "$GITHUB_STEP_SUMMARY"
           elif [ -n "$pr" ]; then
-            echo "G4KLX's master has $count new commits, already in #$pr" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "G4KLX's master has $count new commits; rebuilding #$pr" | tee -a "$GITHUB_STEP_SUMMARY"
             echo "action=update" >> "$GITHUB_OUTPUT"
           elif [ -n "$manual" ]; then
             echo "G4KLX's master has $count new commits; a merge is being resolved in #$manual" | tee -a "$GITHUB_STEP_SUMMARY"
           else
             echo "action=open" >> "$GITHUB_OUTPUT"
           fi
+          echo "master=$master" >> "$GITHUB_OUTPUT"
           echo "count=$count" >> "$GITHUB_OUTPUT"
           echo "pr=$pr" >> "$GITHUB_OUTPUT"
 
-      - name: Test the merge and build
+      - name: Merge, build and commit the release binaries
         if: steps.check.outputs.action != ''
-        id: test
+        id: build
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if git merge -q --no-commit --no-ff upstream/master; then
-            echo "merge=clean" >> "$GITHUB_OUTPUT"
-            if ./build-all.sh > build.log 2>&1; then
-              echo "build=succeeded, $(grep -c 'warning:' build.log || true) warnings" >> "$GITHUB_OUTPUT"
-            else
-              echo "build=failed" >> "$GITHUB_OUTPUT"
-              tail -30 build.log
-            fi
-          else
+          if ! git merge -q --no-ff -m "Merge G4KLX's master at $(git rev-parse --short upstream/master)" upstream/master; then
             echo "merge=conflicts in $(git diff --name-only --diff-filter=U | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
-            echo "build=not attempted" >> "$GITHUB_OUTPUT"
+            echo "binaries=not built" >> "$GITHUB_OUTPUT"
+            git merge --abort
+            # The pull request shows the conflicts
+            echo "push=upstream/master" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          git merge --abort || true
+          echo "merge=clean" >> "$GITHUB_OUTPUT"
+          echo "push=HEAD" >> "$GITHUB_OUTPUT"
+          # In case G4KLX moved a submodule
+          git submodule update --init
+
+          # The images take their GitID from the Makefile's git rev-parse --short HEAD
+          merge=$(git rev-parse --short HEAD)
+          version=$(sed -n 's/^#define *VERSION *"\(.*\)"/\1/p' Version.h)
+          rm -f GitVersion.h
+          if ! ./build-all.sh > build.log 2>&1; then
+            tail -30 build.log
+            echo "binaries=not committed: the build failed" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          warnings=$(grep -c 'warning:' build.log || true)
+
+          bad=""
+          for image in release/*; do
+            grep -aq "GitID #$merge (M17)" "$image" || bad="$bad ${image#release/}"
+          done
+          if [ -n "$bad" ]; then
+            echo "binaries=not committed: these don't report GitID #$merge (M17):$bad" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git add -A release
+          git commit -q -F - <<EOF
+          Release binaries for $merge ($version, M17)
+
+          Built by the Upstream sync workflow with build-all.sh in
+          debian:bookworm, as the Build workflow does. Every image reports
+          G4KLX's version $version with GitID #$merge and the (M17) marker.
+          EOF
+          echo "binaries=committed for $merge ($version, M17), built with $warnings warnings" >> "$GITHUB_OUTPUT"
 
       - name: Open or update the pull request
         if: steps.check.outputs.action != ''
         run: |
+          master=${{ steps.check.outputs.master }}
           {
             echo "G4KLX's master has ${{ steps.check.outputs.count }} commits that aren't in this master:"
             echo
-            git log --format='- %h %s (%an)' HEAD..upstream/master | head -50
+            git log --format='- %h %s (%an)' "$master..upstream/master" | head -50
             echo
-            echo "Test merge: ${{ steps.test.outputs.merge }}"
+            echo "Merge: ${{ steps.build.outputs.merge }}"
             echo
-            echo "Build of the merge: ${{ steps.test.outputs.build }}"
+            echo "Release binaries: ${{ steps.build.outputs.binaries }}"
             echo
-            echo "Checked $(date -u '+%Y-%m-%d %H:%M UTC') at $(git rev-parse --short upstream/master)."
+            echo "Built $(date -u '+%Y-%m-%d %H:%M UTC') from $(git rev-parse --short "$master") and G4KLX's $(git rev-parse --short upstream/master)."
             echo
-            echo "Merge with \"Create a merge commit\". If the merge conflicts, merge g4klx/master into a branch off master locally, resolve the conflicts there, open a pull request titled \"Merge G4KLX's master\" from that branch and close this one."
+            echo "Merge with \"Create a merge commit\". If the merge conflicts, merge g4klx/master into a branch off master locally, resolve the conflicts there, add the release binaries commit, open a pull request titled \"Merge G4KLX's master\" from that branch and close this one."
           } > body.md
 
           # Pushed with SYNC_TOKEN, so the Build run for it needs no approval
-          git push -f origin upstream/master:refs/heads/g4klx-master
+          git push -f origin "${{ steps.build.outputs.push }}:refs/heads/g4klx-master"
 
           if [ "${{ steps.check.outputs.action }}" = "update" ]; then
             # gh pr edit fails on the retired Projects (classic) API
@@ -123,7 +172,7 @@ jobs:
               --title "Merge G4KLX's master" --body-file body.md | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
-          if [ "${{ steps.test.outputs.merge }}" != "clean" ] || [ "${{ steps.test.outputs.build }}" = "failed" ]; then
-            echo "::error::The merge needs attention: ${{ steps.test.outputs.merge }}, build ${{ steps.test.outputs.build }}"
+          if [ "${{ steps.build.outputs.merge }}" != "clean" ] || [[ "${{ steps.build.outputs.binaries }}" != committed* ]]; then
+            echo "::error::The merge needs attention: ${{ steps.build.outputs.merge }}; release binaries ${{ steps.build.outputs.binaries }}"
             exit 1
           fi
