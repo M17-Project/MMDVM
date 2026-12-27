@@ -347,7 +347,7 @@ bool CM17RX::correlateSync(uint8_t syncSymbols, const int8_t* syncSymbolValues, 
 
         m_startPtr = startPtr;
 
-        m_endPtr = m_dataPtr + M17_FRAME_LENGTH_SAMPLES - M17_SYNC_LENGTH_SAMPLES - 1U;
+        m_endPtr = m_dataPtr + M17_FRAME_LENGTH_SAMPLES - M17_SYNC_LENGTH_SAMPLES;
         if (m_endPtr >= M17_FRAME_LENGTH_SAMPLES)
           m_endPtr -= M17_FRAME_LENGTH_SAMPLES;
 
