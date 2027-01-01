@@ -29,6 +29,7 @@ bool m_ysfEnable    = true;
 bool m_p25Enable    = true;
 bool m_nxdnEnable   = true;
 bool m_m17Enable    = true;
+bool m_dpmrEnable   = true;
 bool m_pocsagEnable = true;
 bool m_fmEnable     = true;
 
@@ -80,6 +81,11 @@ CM17RX m17RX;
 CM17TX m17TX;
 
 CCalM17 calM17;
+#endif
+
+#if defined(MODE_DPMR)
+CDPMRRX dpmrRX;
+CDPMRTX dpmrTX;
 #endif
 
 #if defined(MODE_POCSAG)
@@ -143,6 +149,11 @@ void loop()
 #if defined(MODE_M17)
   if (m_m17Enable && m_modemState == STATE_M17)
     m17TX.process();
+#endif
+
+#if defined(MODE_DPMR)
+  if (m_dpmrEnable && m_modemState == STATE_DPMR)
+    dpmrTX.process();
 #endif
 
 #if defined(MODE_POCSAG)
